@@ -243,7 +243,8 @@ def _run_cost_sensitivity(
         p: index_predictions(run_dir / f"preds_{p}_{split}.jsonl", eval_jsonl)
         for p in selected_models
     }
-    ref_model = "IS" if "IS" in preds_map else (selected_models[0] if selected_models else None)
+    # Match run_night's goal_only source, retaining a fallback for standalone predictions.
+    ref_model = next((p for p in ("IS", "multi", *selected_models) if p in preds_map), None)
 
     targets: list[tuple[str, str, dict | None]] = [
         ("oracle_ref", "oracle_ref", None),

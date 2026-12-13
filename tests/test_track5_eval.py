@@ -124,6 +124,37 @@ def test_standalone_inference(tmp_path, inputs):
     assert float(row["update_err"]) == 0
 
 
+def test_goal_only_sweep_prefers_is_then_multi_then_standalone(tmp_path, inputs):
+    layout = {
+        "family_id": 11,
+        "width": 7,
+        "height": 7,
+        "agent_start": [3, 3],
+        "box_a": [0, 3],
+        "box_b": [6, 3],
+        "cart_start": [3, 0],
+    }
+    (tmp_path / "layouts.json").write_text(json.dumps({"val": [layout]}))
+
+    def sweep(**predictors):
+        for model, probs in predictors.items():
+            rows = [dict(row, probs=probs) for row in inputs]
+            write_jsonl(tmp_path / f"preds_{model}_val.jsonl", rows)
+        result = run_score(tmp_path, "val", "--sensitivity")
+        assert result.returncode == 0, result.stderr
+        with (tmp_path / "out/sensitivity.csv").open() as f:
+            return [row for row in csv.DictReader(f) if row["policy"] == "goal_only"]
+
+    # Force distinct goal beliefs. The base plan uses multi, trained plans use IS.
+    prefer_a, prefer_b = [0.5, 0.5, 0, 0], [0, 0, 0.5, 0.5]
+    direct = sweep(direct=prefer_a)
+    base = sweep(direct=prefer_a, multi=prefer_b)
+    trained = sweep(direct=prefer_b, multi=prefer_b, IS=prefer_a)
+    assert direct and base and trained
+    assert base != direct
+    assert trained == direct
+
+
 @pytest.mark.parametrize("right", [{11: 0.1}, {11: 0.1, 12: float("nan")}])
 def test_invalid_pairs_do_not_silently_change_the_cohort(right):
     with pytest.raises(ValueError):
