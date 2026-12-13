@@ -7,8 +7,8 @@ training:
   seed: 17
   token_budget: 800000      # 测速后统一选定 400000 / 800000 / 1600000
   dtype: "bfloat16"
-  learning_rate: 1.0e-4
-  effective_batch_size: 32
+  learning_rate: 5.0e-5
+  effective_batch_size: 8
   per_device_batch_size: 4
   eval_batch_size: 8
   weight_decay: 0.0

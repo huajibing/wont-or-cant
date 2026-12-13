@@ -6,12 +6,13 @@ import json
 import math
 import random
 import time
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
-from woc.modeling.infer import load_jsonl, resolve_option_token_ids
+from woc.modeling.infer import load_jsonl, option_logits, resolve_option_token_ids
 from woc.modeling.prompts import format_prompt
-from woc.schema import CANONICAL_STATES
+from woc.schema import CANONICAL_STATES, unshuffle_probs
 
 SOFT_GROUPS = frozenset({"IS", "RS", "MS"})
 HARD_GROUPS = frozenset({"IH", "RH"})
@@ -23,9 +24,13 @@ def truncate_by_token_budget(
     token_budget: int,
 ) -> tuple[list[dict[str, Any]], int]:
     """Select complete prefixes sequentially up to `token_budget`."""
+    if len(samples) != len(token_lengths):
+        raise ValueError("Expected one token length per sample")
     selected: list[dict[str, Any]] = []
     used = 0
-    for row, length in zip(samples, token_lengths):
+    for row, length in zip(samples, token_lengths, strict=True):
+        if length <= 0:
+            raise ValueError("Token lengths must be positive")
         if used + length > token_budget:
             break
         selected.append(row)
@@ -46,8 +51,19 @@ def canonical_target_distribution(row: Mapping[str, Any], group: str) -> list[fl
 
 def _canonical_reorder_indices(option_order: Sequence[str]) -> list[int]:
     """Return indices `idx` such that option_logits[idx] is aligned to CANONICAL_STATES."""
-    pos_map = {state: i for i, state in enumerate(option_order)}
-    return [pos_map[state] for state in CANONICAL_STATES]
+    return [int(i) for i in unshuffle_probs(range(len(CANONICAL_STATES)), option_order)]
+
+
+def micro_batches(
+    num_samples: int, effective_batch_size: int, micro_batch_size: int
+) -> Iterator[tuple[int, int, int]]:
+    """Yield [start, stop) plus the actual size of this optimizer update."""
+    if effective_batch_size <= 0 or micro_batch_size <= 0:
+        raise ValueError("Batch sizes must be positive")
+    for first in range(0, num_samples, effective_batch_size):
+        end = min(first + effective_batch_size, num_samples)
+        for start in range(first, end, micro_batch_size):
+            yield start, min(start + micro_batch_size, end), end - first
 
 
 def _maybe_init_tracker(cfg: Mapping[str, Any], exp_id: str, group: str) -> tuple[Any, str | None]:
@@ -61,16 +77,16 @@ def _maybe_init_tracker(cfg: Mapping[str, Any], exp_id: str, group: str) -> tupl
             run = swanlab.init(project=project, experiment_name=exp_id, config=dict(cfg))
             url = getattr(run, "public", None)
             return ("swanlab", swanlab), str(url) if url else None
-        except Exception as exc:
-            print(f"[warn] SwanLab unavailable ({exc}); continuing without online tracker.")
+        except Exception as exc:  # noqa: BLE001 - training can run without an optional tracker
+            print(f"[warn] SwanLab unavailable ({type(exc).__name__}). Continuing offline.")
     elif backend == "wandb":
         try:
             import wandb
 
             run = wandb.init(project=project, name=exp_id, config=dict(cfg))
             return ("wandb", wandb), getattr(run, "url", None)
-        except Exception as exc:
-            print(f"[warn] W&B unavailable ({exc}); continuing without online tracker.")
+        except Exception as exc:  # noqa: BLE001 - training can run without an optional tracker
+            print(f"[warn] W&B unavailable ({type(exc).__name__}). Continuing offline.")
     return ("none", None), None
 
 
@@ -103,7 +119,6 @@ def train_lora_group(
         if per_device_batch_override is not None
         else t_cfg["per_device_batch_size"]
     )
-    grad_accum = max(1, math.ceil(eff_bs / micro_bs))
     dtype_name = str(t_cfg.get("dtype", "bfloat16"))
     torch_dtype = getattr(torch, dtype_name)
 
@@ -121,12 +136,14 @@ def train_lora_group(
 
     all_rows = load_jsonl(train_jsonl)
     prompts = [format_prompt(r["text"], prompt_mode="train") for r in all_rows]
-    lengths = [len(tokenizer.encode(p, add_special_tokens=True)) for p in prompts]
+    token_ids = tokenizer(prompts, add_special_tokens=True, truncation=False)["input_ids"]
+    lengths = [len(ids) for ids in token_ids]
     selected_rows, actual_tokens = truncate_by_token_budget(all_rows, lengths, token_budget)
     if not selected_rows:
         raise RuntimeError(f"Token budget {token_budget} too small for a single sample.")
 
     budget_gap = token_budget - actual_tokens
+    batches = list(micro_batches(len(selected_rows), eff_bs, micro_bs))
     print(
         f"[train:{group}] Selected {len(selected_rows)}/{len(all_rows)} samples | "
         f"tokens={actual_tokens}/{token_budget} (gap={budget_gap})"
@@ -162,8 +179,7 @@ def train_lora_group(
         lr=lr,
         weight_decay=float(t_cfg.get("weight_decay", 0.0)),
     )
-    num_micro_steps = math.ceil(len(selected_rows) / micro_bs)
-    num_opt_steps = max(1, math.ceil(num_micro_steps / grad_accum))
+    num_opt_steps = math.ceil(len(selected_rows) / eff_bs)
     warmup_steps = int(num_opt_steps * float(t_cfg.get("warmup_ratio", 0.05)))
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, num_opt_steps)
 
@@ -173,14 +189,15 @@ def train_lora_group(
     running_loss = 0.0
     opt_step = 0
 
-    for micro_idx, start in enumerate(range(0, len(selected_rows), micro_bs), start=1):
-        batch = selected_rows[start : start + micro_bs]
-        b_prompts = [format_prompt(r["text"], prompt_mode="train") for r in batch]
-        enc = tokenizer(b_prompts, return_tensors="pt", padding=True, truncation=True).to(device)
-
-        outputs = model(**enc)
-        # Left padding -> final token logits are at index -1
-        opt_logits = outputs.logits[:, -1, option_ids].float()  # [B, 4] in option_order
+    for start, stop, update_size in batches:
+        batch = selected_rows[start:stop]
+        enc = tokenizer.pad(
+            {"input_ids": token_ids[start:stop]},
+            padding=True,
+            return_tensors="pt",
+            return_attention_mask=True,
+        ).to(device)
+        opt_logits = option_logits(model, enc, option_ids)
 
         # Reorder each row's 4 option logits into canonical order (AL, AH, BL, BH)
         reorder = torch.tensor(
@@ -196,21 +213,24 @@ def train_lora_group(
             dtype=torch.float32,
             device=device,
         )
-        loss = -(targets * log_probs).sum(dim=-1).mean()
-        (loss / grad_accum).backward()
-        running_loss += float(loss.item())
+        # Every sample in the update contributes equally, even in a short final batch.
+        loss_sum = -(targets * log_probs).sum()
+        (loss_sum / update_size).backward()
+        running_loss += loss_sum.item()
 
-        if micro_idx % grad_accum == 0 or micro_idx == num_micro_steps:
+        if stop % eff_bs == 0 or stop == len(selected_rows):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
             opt_step += 1
             if opt_step % 5 == 0 or opt_step == num_opt_steps:
-                avg_l = running_loss / micro_idx
+                avg_l = running_loss / stop
                 print(f"[train:{group}] step {opt_step}/{num_opt_steps} | loss={avg_l:.4f}")
                 if tracker_kind in ("swanlab", "wandb") and tracker_mod is not None:
-                    tracker_mod.log({"train/loss": avg_l, "train/lr": scheduler.get_last_lr()[0]}, step=opt_step)
+                    tracker_mod.log(
+                        {"train/loss": avg_l, "train/lr": scheduler.get_last_lr()[0]}, step=opt_step
+                    )
 
     elapsed = max(time.perf_counter() - t0, 1e-6)
     adapter_out_dir.mkdir(parents=True, exist_ok=True)
@@ -220,8 +240,8 @@ def train_lora_group(
     if tracker_kind in ("swanlab", "wandb") and tracker_mod is not None:
         try:
             tracker_mod.finish()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - the adapter was already saved
+            print(f"[warn] Could not finish {tracker_kind} ({type(exc).__name__}).")
 
     stats = {
         "group": group,
@@ -232,12 +252,14 @@ def train_lora_group(
         "num_samples": len(selected_rows),
         "trainable_params": trainable_params,
         "total_params": total_params,
-        "final_avg_loss": running_loss / max(1, num_micro_steps),
+        "final_avg_loss": running_loss / len(selected_rows),
         "elapsed_sec": elapsed,
         "tokens_per_sec": actual_tokens / elapsed,
         "tracker_url": tracker_url,
     }
-    (adapter_out_dir / "train_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+    (adapter_out_dir / "train_stats.json").write_text(
+        json.dumps(stats, indent=2) + "\n", encoding="utf-8"
+    )
     return stats
 
 

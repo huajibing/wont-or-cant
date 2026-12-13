@@ -6,8 +6,9 @@ import json
 import math
 import random
 import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from woc.modeling.prompts import OPTION_TOKENS, format_prompt
 from woc.schema import CANONICAL_STATES, unshuffle_probs, validate_prediction_record
@@ -120,6 +121,43 @@ def resolve_option_token_ids(tokenizer: Any) -> list[int]:
     return ids
 
 
+def option_logits(model: Any, inputs: Mapping[str, Any], option_ids: Sequence[int]) -> Any:
+    """Read four option logits at the last non-padding token of a left-padded batch."""
+    # Qwen3 can project just the last hidden state to the vocabulary.
+    kwargs = {"logits_to_keep": 1} if model.config.model_type == "qwen3" else {}
+    output = model(**inputs, use_cache=False, **kwargs)
+    return output.logits[:, -1, list(option_ids)].float()
+
+
+def predict_unique_texts(
+    samples: Sequence[dict[str, Any]],
+    batch_size: int,
+    predict_batch: Callable[[list[str]], list[list[float]]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Share a forward pass for equal visible texts, retaining every sample in input order."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    texts = list(dict.fromkeys(r["text"] for r in samples))
+    by_text: dict[str, list[float]] = {}
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start : start + batch_size]
+        by_text.update(zip(batch, predict_batch(batch), strict=True))
+
+    # Each row owns its own mapping from option positions to canonical states.
+    preds: list[dict[str, Any]] = []
+    for row in samples:
+        pred = {
+            "sample_id": row["sample_id"],
+            "family_id": int(row["family_id"]),
+            "cart_timing": row["cart_timing"],
+            "step": int(row["step"]),
+            "probs": unshuffle_probs(by_text[row["text"]], row["option_order"]),
+        }
+        validate_prediction_record(pred)
+        preds.append(pred)
+    return preds, len(texts)
+
+
 def run_hf_inference(
     samples: Sequence[dict[str, Any]],
     *,
@@ -154,34 +192,21 @@ def run_hf_inference(
     model.eval()
 
     device = next(model.parameters()).device
-    preds: list[dict[str, Any]] = []
+
+    def predict_batch(batch: list[str]) -> list[list[float]]:
+        prompts = [format_prompt(text, prompt_mode=prompt_mode) for text in batch]
+        enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True).to(device)
+        logits = option_logits(model, enc, option_ids)
+        return torch.softmax(logits, dim=-1).cpu().tolist()
+
     t0 = time.perf_counter()
-
-    with torch.no_grad():
-        for start in range(0, len(samples), batch_size):
-            batch = samples[start : start + batch_size]
-            prompts = [format_prompt(r["text"], prompt_mode=prompt_mode) for r in batch]
-            enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True).to(device)
-            outputs = model(**enc)
-            # Left padding guarantees the final prompt token is at index -1
-            last_logits = outputs.logits[:, -1, option_ids].float()
-            opt_probs = torch.softmax(last_logits, dim=-1).cpu().tolist()
-
-            for row, p_opt in zip(batch, opt_probs):
-                canonical = unshuffle_probs(p_opt, row["option_order"])
-                pred = {
-                    "sample_id": row["sample_id"],
-                    "family_id": int(row["family_id"]),
-                    "cart_timing": row["cart_timing"],
-                    "step": int(row["step"]),
-                    "probs": canonical,
-                }
-                validate_prediction_record(pred)
-                preds.append(pred)
+    with torch.inference_mode():
+        preds, unique_prompts = predict_unique_texts(samples, batch_size, predict_batch)
 
     elapsed = max(time.perf_counter() - t0, 1e-6)
     stats = {
         "num_samples": float(len(samples)),
+        "unique_prompts": float(unique_prompts),
         "elapsed_sec": elapsed,
         "samples_per_sec": len(samples) / elapsed,
     }
