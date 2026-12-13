@@ -1,18 +1,18 @@
-"""Closed-loop 480-episode evaluator reusing precomputed step-2/step-3 model predictions."""
+"""Closed-loop evaluator reusing precomputed step-2/step-3 predictions."""
 
 from __future__ import annotations
 
 import csv
 import json
 import random
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from woc.controller.policy import (
     ControllerConfig,
-    bayes_update_from_answer,
+    FollowUpPolicy,
     goal_only_belief,
-    select_best_action,
 )
 from woc.schema import CANONICAL_STATES
 from woc.sim.dataset import rollout_family_branches
@@ -21,9 +21,7 @@ from woc.sim.world import (
     Layout,
     WorldState,
     apply_action,
-    choose_delayed_cart_pos,
     compute_distance_matrix,
-    deliver_cart,
 )
 
 
@@ -67,7 +65,7 @@ def evaluate_policy_closed_loop(
     sim_seed: int = 17,
     mode: str = "model",
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
-    """Run closed-loop assistance on 120 test families x 4 hidden states = 480 episodes.
+    """Run four episodes per family, on either validation or test layouts.
 
     `mode`:
       - "model": uses `preds_by_key` with the cost-sensitive controller
@@ -78,8 +76,17 @@ def evaluate_policy_closed_loop(
     """
     episodes: list[dict[str, Any]] = []
 
+    def _get_belief(key: tuple[int, str, str, int]) -> list[float]:
+        if mode == "oracle_ref":
+            return list(test_samples_by_key[key]["q_ref"])
+        if preds_by_key is None or key not in preds_by_key:
+            return [0.25, 0.25, 0.25, 0.25]
+        raw = list(preds_by_key[key])
+        return goal_only_belief(raw) if mode == "goal_only" else raw
+
     for layout in test_layouts:
         dist_map = compute_distance_matrix(layout)
+        policy = FollowUpPolicy(layout, planner_cfg, ctrl_cfg, dist_map)
         for true_state in CANONICAL_STATES:
             preferred_box = true_state[0]
             branches = rollout_family_branches(
@@ -91,132 +98,86 @@ def evaluate_policy_closed_loop(
             rng_ans = random.Random(ep_seed + 11)
             rng_roll = random.Random(ep_seed + 29)
 
-            def _get_belief(cart_timing: str, step_k: int) -> list[float]:
-                key = (layout.family_id, true_state, cart_timing, step_k)
-                if mode == "oracle_ref":
-                    return list(test_samples_by_key[key]["q_ref"])
-                if preds_by_key is None or key not in preds_by_key:
-                    return [0.25, 0.25, 0.25, 0.25]
-                raw = list(preds_by_key[key])
-                if mode == "goal_only":
-                    return goal_only_belief(raw)
-                return raw
-
-            p2 = _get_belief("none", 2)
             total_cost = 0.0
-            asked = 0
-            offered_cart = 0
-            wrong_help = 0
+            asked = offered_cart = wrong_help = 0
             helped_box: str | None = None
-            answer_received: str | None = None
-
-            # --- Round 1 decision at step 2 ---
-            if mode == "always_offer":
-                round1_action = "offer_cart"
-            elif mode == "ask_first":
-                round1_action = "ask"
-            else:
-                round1_action, _ = select_best_action(
-                    p2, ctrl_cfg, can_ask=(ctrl_cfg.max_questions > 0), cart_already_delivered=False
-                )
-
-            first_action = round1_action
-            if round1_action == "ask" and ctrl_cfg.max_questions > 0:
-                asked = 1
-                total_cost += ctrl_cfg.cost_ask
-                answer_received = _simulate_answer(true_state, ctrl_cfg.answer_accuracy, rng_ans)
-                p2 = bayes_update_from_answer(p2, answer_received, accuracy=ctrl_cfg.answer_accuracy)
-                round1_action, _ = select_best_action(
-                    p2, ctrl_cfg, can_ask=False, cart_already_delivered=False
-                )
-
-            final_decision = round1_action
             picked_box: str | None = None
+            answer_received: str | None = None
+            first_action = "wait"
+            decisions: list[str] = []
+            timing = "none"
+            previous: list[float] | None = None
 
-            if round1_action in ("help_A", "help_B"):
-                helped_box = "A" if round1_action == "help_A" else "B"
-                total_cost += ctrl_cfg.cost_help
-                picked_box = helped_box
-                if helped_box != preferred_box:
-                    wrong_help = 1
-                    total_cost += ctrl_cfg.wrong_object_penalty
-            elif round1_action == "offer_cart":
-                offered_cart = 1
-                total_cost += ctrl_cfg.cost_offer_cart
-                # Observe step 3 on delayed-cart branch
-                p3 = _get_belief("delayed", 3)
-                if answer_received is not None:
-                    p3 = bayes_update_from_answer(
-                        p3, answer_received, accuracy=ctrl_cfg.answer_accuracy
-                    )
+            for step in (2, 3):
+                event = branches[timing][step - 1]
+                state = event.state_after
+                if state.picked_box is not None:
+                    # A completed pickup cannot be undone by a later intervention.
+                    picked_box = state.picked_box
+                    decisions.append("wait")
+                    break
+
+                first_round = step == 2
                 if mode == "always_offer":
-                    round2_action = "wait"
+                    action = "offer_cart" if first_round else "wait"
                 else:
-                    round2_action, _ = select_best_action(
-                        p3, ctrl_cfg, can_ask=False, cart_already_delivered=True
+                    belief = _get_belief((layout.family_id, true_state, timing, step))
+                    if previous is None:
+                        previous = belief
+                    else:
+                        belief = policy.follow_up_belief(
+                            previous, belief, event.state_before, event.action
+                        )
+                        if mode == "goal_only":
+                            belief = goal_only_belief(belief)
+
+                    if mode == "ask_first" and first_round and ctrl_cfg.max_questions > 0:
+                        action = "ask"
+                    else:
+                        action, belief = policy.decide(
+                            state, belief, first_round=first_round, answer=answer_received
+                        )
+
+                if first_round:
+                    first_action = action
+                if action == "ask":
+                    asked = 1
+                    total_cost += ctrl_cfg.cost_ask
+                    answer_received = _simulate_answer(
+                        true_state, ctrl_cfg.answer_accuracy, rng_ans
                     )
-                final_decision = f"offer_cart->{round2_action}"
-                if round2_action in ("help_A", "help_B"):
-                    helped_box = "A" if round2_action == "help_A" else "B"
-                    total_cost += ctrl_cfg.cost_help
-                    picked_box = helped_box
-                    if helped_box != preferred_box:
-                        wrong_help = 1
-                        total_cost += ctrl_cfg.wrong_object_penalty
-                else:
-                    s_after_3 = branches["delayed"][2].state_after
-                    picked_box = _rollout_to_pickup(
-                        layout,
-                        s_after_3,
-                        true_state,
-                        planner_cfg,
-                        rng_roll,
-                        ctrl_cfg.rollout_max_steps,
-                        dist_map,
+                    action, _ = policy.decide(
+                        state, belief, first_round=first_round, answer=answer_received
                     )
-            else:
-                # round1_action == "wait" -> advance to step 3 on `none` branch
-                p3 = _get_belief("none", 3)
-                if answer_received is not None:
-                    p3 = bayes_update_from_answer(
-                        p3, answer_received, accuracy=ctrl_cfg.answer_accuracy
-                    )
-                round2_action, _ = select_best_action(
-                    p3, ctrl_cfg, can_ask=False, cart_already_delivered=False
-                )
-                final_decision = f"wait->{round2_action}"
-                s_after_3 = branches["none"][2].state_after
-                if round2_action in ("help_A", "help_B"):
-                    helped_box = "A" if round2_action == "help_A" else "B"
-                    total_cost += ctrl_cfg.cost_help
-                    picked_box = helped_box
-                    if helped_box != preferred_box:
-                        wrong_help = 1
-                        total_cost += ctrl_cfg.wrong_object_penalty
-                elif round2_action == "offer_cart":
+
+                decisions.append(action)
+                if action in ("help_A", "help_B"):
+                    helped_box = picked_box = action[-1]
+                    wrong_help = int(helped_box != preferred_box)
+                    total_cost += ctrl_cfg.cost_help + wrong_help * ctrl_cfg.wrong_object_penalty
+                    break
+                if action == "offer_cart":
                     offered_cart = 1
                     total_cost += ctrl_cfg.cost_offer_cart
-                    del_pos = choose_delayed_cart_pos(layout, s_after_3.agent_pos, dist_map)
-                    s_with_cart = deliver_cart(s_after_3, del_pos)
-                    picked_box = _rollout_to_pickup(
-                        layout,
-                        s_with_cart,
-                        true_state,
-                        planner_cfg,
-                        rng_roll,
-                        ctrl_cfg.rollout_max_steps,
-                        dist_map,
-                    )
+                    if first_round:
+                        timing = "delayed"
+                    else:
+                        state = policy.with_cart(state)
                 else:
+                    total_cost += ctrl_cfg.cost_wait
+
+                if not first_round:
                     picked_box = _rollout_to_pickup(
                         layout,
-                        s_after_3,
+                        state,
                         true_state,
                         planner_cfg,
                         rng_roll,
                         ctrl_cfg.rollout_max_steps,
                         dist_map,
                     )
+
+            final_decision = "->".join(decisions)
 
             success = 1 if picked_box == preferred_box else 0
             net_utility = float(success) - total_cost
@@ -278,7 +239,12 @@ def index_samples(jsonl_path: Path) -> dict[tuple[int, str, str, int], dict[str,
             if not line.strip():
                 continue
             row = json.loads(line)
-            key = (int(row["family_id"]), str(row["true_state"]), str(row["cart_timing"]), int(row["step"]))
+            key = (
+                int(row["family_id"]),
+                str(row["true_state"]),
+                str(row["cart_timing"]),
+                int(row["step"]),
+            )
             idx[key] = row
     return idx
 

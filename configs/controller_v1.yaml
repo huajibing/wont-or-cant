@@ -12,6 +12,12 @@ ask_policy:
   max_questions: 1
   answer_accuracy: 0.90     # 回答以 90% 概率反映真实首选箱
 
+rollout_max_steps: 15       # 第 3 步后用户最多还能行动的次数
+# 第 3 步用已观测到的动作更新上一步预测，再与当前预测做线性加权。0 只用当前预测。
+forecast_weight: 0.50
+# 用户可能马上拿 B 或已到末轮时复核等待决定，递车后复核直接帮搬。1.0 关闭。
+last_chance_temperature: 2.0
+
 baselines:
   - "always_offer"
   - "ask_first"
