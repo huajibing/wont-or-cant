@@ -746,7 +746,7 @@ def _latex_tables(
                 + ".}",
                 r"\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}",
                 r"\toprule",
-                r"Policy & $n_{\text{diag}}$ & $B_{\text{ex}}$ [95\% CI] & $L_{\text{sf}}$ [95\% CI] \\",
+                r"Policy & $n_{\mathrm{diag}}$ & $B_{\mathrm{ex}}$ [95\% CI] & $L_{\mathrm{sf}}$ [95\% CI] \\",
                 r"\midrule",
             ]
         )
@@ -767,7 +767,7 @@ def _latex_tables(
         lines.extend(
             [
                 r"\begin{table}[!htbp]\centering\footnotesize",
-                r"\caption{Calibration (ECE) and predictive entropy relative to exact posterior $q_{\text{ref}}$. "
+                r"\caption{Calibration (ECE) and predictive entropy relative to exact posterior $q_{\mathrm{ref}}$. "
                 + _tex(context)
                 + ".}",
                 r"\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}",
@@ -889,8 +889,8 @@ _SERIES_MARKERS = ("o", "s", "^", "D", "v", "P", "X", "*")
 def _q1_plot(fig: Any, q1_rows: Sequence[Row]) -> None:
     """Two-panel horizontal 95% CI plot for Q1 B_excess and L_shortfall."""
     specs = (
-        ("B_excess", "B excess  (P(B) − q(B), >0 = over-commits to B)"),
-        ("L_shortfall", "L shortfall  (q(Low) − P(Low), >0 = ignores low strength)"),
+        ("B_excess", "Excess preference for B  (P(B) − q(B))"),
+        ("L_shortfall", "Low-strength shortfall  (q(L) − P(L))"),
     )
     axes = fig.subplots(1, 2, squeeze=False, sharey=True)[0]
     y = range(len(q1_rows))
@@ -972,12 +972,21 @@ def _calibration_plot(fig: Any, payload: Mapping[str, Any]) -> None:
                 label=f"{pol} ({ece_map[pol]:.3f})",
             )
     ax_rel.set_xlim(0.2, 1.02)
-    ax_rel.set_ylim(0.0, 1.05)
+    ax_rel.set_ylim(-0.03, 1.05)
     ax_rel.set_xlabel("Predicted max probability")
     ax_rel.set_ylabel("Empirical accuracy")
     ax_rel.set_title("Reliability diagram (ECE in legend)", loc="left")
     ax_rel.grid(color="#e4e9ef", lw=0.6)
-    ax_rel.legend(frameon=False, fontsize=6.8, loc="upper left")
+    handles, labels = ax_rel.get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="outside lower center",
+        ncols=min(4, len(labels)),
+        frameon=False,
+        fontsize=7.5,
+        columnspacing=1.4,
+    )
 
     # Right panel: Predictive entropy vs exact reference entropy
     y = range(len(cal_rows))
@@ -985,14 +994,13 @@ def _calibration_plot(fig: Any, payload: Mapping[str, Any]) -> None:
     ref_h = float(cal_rows[0]["ref_mean_entropy"])
     colors = ["#1554a6" if abs(e - ref_h) <= 0.12 else "#ad441d" for e in ents]
     ax_ent.barh(list(y), ents, color=colors, height=0.58)
-    ax_ent.axvline(ref_h, color="#123454", lw=1.2, ls="--", label=f"Exact q_ref ({ref_h:.3f})")
+    ax_ent.axvline(ref_h, color="#123454", lw=1.2, ls="--")
     ax_ent.set_yticks(list(y), policies)
     ax_ent.invert_yaxis()
     ax_ent.set_xlabel("Mean entropy H(p) [nats]")
-    ax_ent.set_title("Soft vs hard predictive entropy", loc="left")
+    ax_ent.set_title(f"Entropy (dashed reference at {ref_h:.3f})", loc="left")
     ax_ent.grid(axis="x", color="#e4e9ef", lw=0.6)
     ax_ent.set_axisbelow(True)
-    ax_ent.legend(frameon=False, fontsize=7.2, loc="lower right")
 
 
 def _sensitivity_plot(fig: Any, sensitivity_rows: Sequence[Row]) -> None:
@@ -1111,7 +1119,7 @@ def export_paper(
                 "Q1 capability-vs-preference confound (95% family bootstrap CI)",
                 (
                     "Family-level 95\\% bootstrap intervals for signed excess preference for B "
-                    "($B_{\\text{ex}}$) and low-strength shortfall ($L_{\\text{sf}}$) on "
+                    "($B_{\\mathrm{ex}}$) and low-strength shortfall ($L_{\\mathrm{sf}}$) on "
                     "step-2 no-cart AL prefixes starting nearer B."
                 ),
             )
@@ -1137,10 +1145,10 @@ def export_paper(
                 {"rows": calibration_rows, "bins": calibration_bins},
                 _calibration_plot,
                 2.9,
-                "Confidence calibration and predictive entropy (soft vs hard targets)",
+                "Confidence calibration and predictive entropy",
                 (
                     "Left: top-1 reliability diagram with ECE. Right: mean predictive entropy "
-                    "compared against exact reference posterior entropy $H(q_{\\text{ref}})$."
+                    "compared against exact reference posterior entropy $H(q_{\\mathrm{ref}})$."
                 ),
             )
         )

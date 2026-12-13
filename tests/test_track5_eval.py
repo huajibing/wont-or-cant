@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -303,8 +304,33 @@ def test_latex_table_escapes_names_and_omits_missing_metrics():
     assert "Joint inference" not in tables
 
 
+def test_q1_and_calibration_tables_need_only_booktabs():
+    from woc.eval.report import _latex_tables
+
+    diagnostic = {"policy": "IS", "diag_families": 4}
+    for metric in ("B_excess", "L_shortfall"):
+        diagnostic.update({metric: 0.0, metric + "_ci95_low": -0.1, metric + "_ci95_high": 0.1})
+    calibration = {
+        "policy": "IS",
+        "ece": 0.1,
+        "accuracy": 0.6,
+        "mean_max_prob": 0.7,
+        "mean_entropy": 0.4,
+        "entropy_gap": 0.1,
+    }
+    tables = _latex_tables([], [], "VAL", q1_rows=[diagnostic], calibration_rows=[calibration])
+    assert "Q1 diagnostic" in tables and "Calibration" in tables
+    assert r"\text{" not in tables  # \text requires amsmath.
+
+
 def test_paper_preview_does_not_change_scores(tmp_path, inputs):
     pytest.importorskip("matplotlib")
+    # Include the Q1 table and caption as well as the calibration outputs.
+    path = tmp_path / "val_eval.jsonl"
+    samples = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in samples:
+        row["meta"] = {"diagnostic_al_near_b": row["true_state"] == "AL"}
+    write_jsonl(path, samples)
     for policy in ("direct", "multi"):
         write_jsonl(tmp_path / f"preds_{policy}_val.jsonl", inputs)
     output = tmp_path / "out"
@@ -319,5 +345,30 @@ def test_paper_preview_does_not_change_scores(tmp_path, inputs):
     tables = (folder / "tables.tex").read_text()
     assert "PREVIEW / VAL / MOCK" in tables and "Closed-loop assistance" not in tables
     assert "multi - direct" in tables and "0.7500" in tables
-    for name in ("effects", "beliefs"):
+    for name in ("effects", "beliefs", "q1_diagnostic", "calibration"):
         assert (folder / f"{name}.pdf").read_bytes().startswith(b"%PDF-")
+    assert r"\text{" not in (folder / "paper.tex").read_text()
+    # TeX remains optional on the scoring host.
+    if shutil.which("pdflatex") and shutil.which("kpsewhich"):
+        for package in ("booktabs", "graphicx", "geometry"):
+            found = subprocess.run(
+                ["kpsewhich", package + ".sty"], check=False, capture_output=True
+            )
+            if found.returncode:
+                return
+        result = subprocess.run(
+            [
+                "pdflatex",
+                "-no-shell-escape",
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "paper.tex",
+            ],
+            cwd=folder,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stdout[-2000:]
+        assert (folder / "paper.pdf").read_bytes().startswith(b"%PDF-")
