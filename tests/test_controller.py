@@ -100,6 +100,36 @@ class TestFollowUpPolicy(unittest.TestCase):
         self.assertEqual(plain.decide(state, probs, first_round=True)[0], "wait")
         self.assertEqual(guarded.decide(state, probs, first_round=True)[0], "offer_cart")
 
+    def test_recheck_direct_help_before_cart_without_forbidding_it(self):
+        state = WorldState(ROOM.box_b, False, None, False, step=2)
+        probs = [0.96, 0.03, 0.005, 0.005]
+        plain = make_policy(cost_offer_cart=0.20)
+        guarded = make_policy(cost_offer_cart=0.20, last_chance_temperature=2.0)
+        self.assertEqual(plain.decide(state, probs, first_round=True)[0], "help_A")
+        self.assertEqual(guarded.decide(state, probs, first_round=True)[0], "offer_cart")
+        sure = [1.0, 0.0, 0.0, 0.0]
+        self.assertEqual(guarded.decide(state, sure, first_round=True)[0], "help_A")
+
+    def test_late_recheck_can_offer_cart_instead_of_picking_the_wrong_box(self):
+        cfg = ControllerConfig(cost_offer_cart=0.20, last_chance_temperature=2.0)
+        for ep in evaluate(cfg, final=[0.96, 0.03, 0.005, 0.005]):
+            self.assertEqual(ep["final_decision"], "wait->offer_cart")
+            self.assertEqual(ep["wrong_help"], 0)
+            self.assertEqual(ep["cost"], cfg.cost_offer_cart)
+
+    def test_question_instead_of_direct_help_updates_original_belief_once(self):
+        state = WorldState(ROOM.box_b, False, None, False, step=2)
+        policy = make_policy(cost_offer_cart=0.25, last_chance_temperature=2.0)
+        probs = [0.96, 0.03, 0.005, 0.005]
+        action, prior = policy.decide(state, probs, first_round=True)
+        self.assertEqual(action, "ask")
+        self.assertEqual(prior, probs)
+        confirm, post = policy.decide(state, prior, first_round=True, answer="A")
+        self.assertEqual(confirm, "help_A")
+        self.assertAlmostEqual(post[0], 0.96 * 0.9 / (0.99 * 0.9 + 0.01 * 0.1))
+        reject, _ = policy.decide(state, prior, first_round=True, answer="B")
+        self.assertEqual(reject, "offer_cart")
+
     def test_help_after_cart_must_be_robust_to_a_misleading_answer(self):
         policy = make_policy(rollout_max_steps=8, last_chance_temperature=2.0)
         state = policy.with_cart(WorldState(ROOM.box_b, False, None, False, step=3))

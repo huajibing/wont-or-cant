@@ -309,15 +309,15 @@ class FollowUpPolicy:
         if answer is not None:
             probs = bayes_update_from_answer(probs, answer, self.cfg.answer_accuracy)
         action = self._decide(state, probs, can_ask=can_ask, first_round=first_round)
-        # B may be picked before the next observation. After delivery, avoid
-        # overriding the user's choice on the strength of a single sharp prediction.
+        # B may be picked before the next observation. Direct help commits to a
+        # box immediately, including when it costs less than delivering the cart.
         last_chance = not first_round or state.agent_pos == self.layout.box_b
         risk_of_missing = (
             action == "wait" and last_chance and not state.cart_present and answer is None
         )
-        override = state.cart_present and action in {"help_A", "help_B"}
+        direct_help = action in {"help_A", "help_B"}
         temperature = self.cfg.last_chance_temperature
-        if temperature == 1.0 or not (risk_of_missing or override):
+        if temperature == 1.0 or not (risk_of_missing or direct_help):
             return action, probs
 
         peak = max(probs)
@@ -325,6 +325,9 @@ class FollowUpPolicy:
         total = sum(weights)
         softened = [w / total for w in weights]
         alternative = self._decide(state, softened, can_ask=can_ask, first_round=first_round)
-        if override:
-            return (action if action == alternative else "wait"), probs
-        return alternative, softened
+        # Only commit when both estimates select the same box.
+        if alternative in {"help_A", "help_B"} and alternative != action:
+            return "wait", probs
+        # If a proposed handoff becomes a question, update the original belief.
+        # The answer will trigger its own check before we choose a box.
+        return alternative, probs if direct_help else softened
