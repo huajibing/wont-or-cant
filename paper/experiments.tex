@@ -1,19 +1,29 @@
 \section{Experimental Protocol and Results}
 \label{sec:woc-experiments}
 
-All model design, prompt validation, LoRA+ optimization, and controller tuning are conducted strictly on the $40$-family validation split; the $120$-family test split and out-of-distribution suites remain held out until the final locked evaluation.
+We fit adapters on the $240$ training families. We use the $40$ validation families to select prompts, optimization settings and controller parameters. The $120$ test families and the out-of-distribution evaluations are reserved for the locked protocol.
 
 \subsection{Evaluation Metrics and Family-Level Statistical Testing}
 \label{sec:woc-metrics}
 
-Because prefixes within the same scene family share layout geometry, we never treat same-family prefixes as independent samples. Every inference and closed-loop metric is first averaged within each family $f$, and overall scores report the macro-average across families. Paired model comparisons (e.g., $\texttt{IS} - \texttt{RS}$, $\texttt{IS} - \texttt{IH}$, $\texttt{IS} - \texttt{MS}$) and single-model Q1 bias estimates report $95\%$ percentile confidence intervals from $5{,}000$ family-level bootstrap resamples with fixed seed $17$.
+Prefixes from one scene share a layout and can share an action history. We therefore use scene families as the units of resampling. For inference errors and closed-loop outcomes, we first average within each family and then give families equal weight. We pair models on the same families and report $95\%$ percentile intervals from $5{,}000$ bootstrap resamples (seed $17$). For the Q1 bias estimates, we resample only families meeting the diagnostic criterion.
 
-We evaluate three complementary groups of metrics:
+We distinguish three types of evidence.
 \begin{itemize}
-  \item \textbf{Joint inference and updating:} joint squared error $D = \sum_{h \in \mathcal{H}} (p(h) - q(h))^2$, multiclass Brier score against the one-hot true state $h^*$, forward KL divergence $\mathrm{KL}(q \,\|\, p)$, and delayed-cart update error $\sum_h [(p_3(h) - p_2(h)) - (q_3(h) - q_2(h))]^2$ together with signed step-$3$ minus step-$2$ shifts $\Delta P(A)$ and $\Delta P(\mathrm{AL})$.
-  \item \textbf{Cognitive and psychometric diagnostics:} Q1 capability--preference bias on step-$2$ no-cart $\mathrm{AL}$ prefixes starting nearer $B$, measured by excess preference for $B$ ($B_{\mathrm{ex}} = p(B) - q(B)$) and low-strength shortfall ($L_{\mathrm{sf}} = q(L) - p(L)$); exact KL chain-rule decomposition $\mathrm{KL}(q(G,C)\,\|\,p(G,C)) = \mathrm{KL}(q(G)\,\|\,p(G)) + \mathbb{E}_{q(G)}[\mathrm{KL}(q(C\mid G)\,\|\,p(C\mid G))]$ alongside predicted and reference mutual information $I(G; C)$; top-$1$ expected calibration error (ECE) and predictive entropy gap $H(p) - H(q)$; and multiple-choice option-position total variation bias $\mathrm{TV}_{\mathrm{pos}}$ across displayed slots $1$--$4$ \citep{wocZheng2024}.
-  \item \textbf{Closed-loop assistance and sensitivity:} episode success rate, wrong-object help rate, question rate, cart-offer rate, mean cost, and net utility $U$, plus cost-sensitivity sweeps over $c_{\mathrm{cart}} \in \{0.05, 0.10, 0.15, 0.20\}$ and $c_{\mathrm{ask}} \in \{0.02, 0.04, 0.08\}$ holding predictions fixed.
+  \item \textbf{Inference and updating.} We measure joint squared error $D=\sum_h(p(h)-q(h))^2$, multiclass Brier score against $h^*$, and forward divergence $\mathrm{KL}(q\,\|\,p)$. For delayed delivery we compare the step-$2$ to step-$3$ changes using $\sum_h[(p_3(h)-p_2(h))-(q_3(h)-q_2(h))]^2$. We also report signed changes in $P(A)$ and $P(\mathrm{AL})$.
+  \item \textbf{Belief diagnostics.} For no-cart $\mathrm{AL}$ prefixes at step $2$ starting nearer $B$, we measure excess preference for $B$, $B_{\mathrm{ex}}=p(B)-q(B)$, and low-strength shortfall, $L_{\mathrm{sf}}=q(L)-p(L)$. We decompose joint KL into goal error and residual capability error,
+  \[
+    \mathrm{KL}(q(G,C)\,\|\,p(G,C))
+    = \mathrm{KL}(q(G)\,\|\,p(G))
+    + \mathbb{E}_{q(G)}\!\left[\mathrm{KL}(q(C\mid G)\,\|\,p(C\mid G))\right].
+  \]
+  We also compare mutual information $I(G;C)$ and the entropy gap $H(p)-H(q)$.
+  \item \textbf{Assistance.} We report success, wrong-object help, questions and cart offers as rates, together with mean cost and net utility $U$. Keeping predictions fixed, we vary one cost at a time. Cart costs are $0.05$, $0.10$, $0.15$ and $0.20$. Question costs are $0.02$, $0.04$ and $0.08$.
 \end{itemize}
+
+For calibration, we pool prefixes into ten equal-width bins by maximum predicted probability. Expected calibration error (ECE) averages the absolute gap between mean confidence and accuracy in each nonempty bin, weighted by its share of prefixes. For accuracy, ties go to the first maximum in canonical state order.
+
+For the option-position audit \citep{wocZheng2024}, we map probabilities back to the four displayed slots. $\mathrm{TV}_{\mathrm{pos}}$ compares the model's mean slot probabilities with the reference slot means. $\mathrm{TV}_{\mathrm{top1}}$ compares the frequency of winning slots with a uniform distribution. In this audit, exact ties share one vote equally so the display order cannot break a tie.
 
 \subsection{Q1: Do Zero-Shot Prompts Confuse Capability Limits with Preferences?}
 \label{sec:woc-q1}
@@ -24,11 +34,11 @@ We evaluate \texttt{direct} and \texttt{multi} zero-shot prompting on the $120$-
 \subsection{Q2: Intervention Coverage, Posterior Supervision, and Calibration}
 \label{sec:woc-q2}
 
-Under the locked $800{,}000$-token budget across \texttt{IS}, \texttt{RS}, \texttt{IH}, \texttt{RH}, and \texttt{MS}, we test three planned contrasts via family-paired bootstrap:
+We compare the five conditions at the same $800{,}000$-token cap. The paired error intervals address three questions.
 \begin{enumerate}
-  \item \textbf{Intervention coverage (\texttt{IS} vs.\ \texttt{RS}):} whether balancing cart timings across matched families lowers $D$, $\mathrm{KL}$, and delayed-cart update error relative to random trajectories.
-  \item \textbf{Soft vs.\ hard supervision (\texttt{IS} vs.\ \texttt{IH}, \texttt{RS} vs.\ \texttt{RH}):} whether exact posterior targets prevent overconfidence (measured by ECE and $H(p) - H(q)$) compared with one-hot hidden-state labels on identical prefixes.
-  \item \textbf{Difficulty matching (\texttt{IS} vs.\ \texttt{MS}):} how much of \texttt{IS}'s advantage over \texttt{RS} persists once posterior entropy, step, and state distributions are matched from a $6\times$ random pool.
+  \item \textbf{Intervention coverage.} Does \texttt{IS} lower $D$, KL and delayed-cart update error relative to \texttt{RS}?
+  \item \textbf{Posterior supervision.} How do \texttt{IS} and \texttt{RS} compare with their one-hot counterparts \texttt{IH} and \texttt{RH} on matched inputs? We examine ECE and entropy gaps separately for signs of overconfidence.
+  \item \textbf{Difficulty matching.} How does the gap between \texttt{IS} and \texttt{RS} change when we compare \texttt{IS} with \texttt{MS}, which also controls for posterior entropy, step and hidden state?
 \end{enumerate}
 We further inspect the KL chain-rule decomposition to separate goal marginal error ($\mathrm{KL}_{\mathrm{goal}}$) from conditional capability coupling ($\mathrm{KL}_{C|G}$) and check whether fine-tuning removes zero-shot slot-position bias.
 % TODO(test-lock): Insert locked 120-family test numbers and cite exported tables.tex, beliefs.pdf, effects.pdf, timing_step.pdf, calibration.pdf, and decomposition.pdf.
@@ -36,7 +46,7 @@ We further inspect the KL chain-rule decomposition to separate goal marginal err
 \subsection{Q3: When Does Better Inference Improve Closed-Loop Assistance?}
 \label{sec:woc-q3}
 
-Holding the controller fixed across all seven language-model predictors and the four reference policies (\texttt{oracle\_ref}, \texttt{always\_offer}, \texttt{ask\_first}, \texttt{goal\_only}), we report closed-loop net utility, success, wrong-object help, and cost across all $480$ test episodes per policy, followed by the cost-sensitivity sweeps. Whenever a paired net-utility interval crosses zero, we explicitly report that downstream utility gains are statistically inconclusive even when inference error improves.
+We compare the seven model predictors under a common controller and include the four reference policies. Each policy runs on $480$ test episodes. The standard cost sweep covers \texttt{direct}, \texttt{multi}, \texttt{IS}, \texttt{RS}, \texttt{IH}, \texttt{oracle\_ref}, \texttt{always\_offer} and \texttt{goal\_only}. When the paired net-utility interval includes zero, we treat the evidence for a utility gain as inconclusive, even if inference improves.
 % TODO(test-lock): Insert locked 120-family Q3 test results and sensitivity.pdf discussion.
 
 \subsection{Out-of-Distribution Generalization}
