@@ -474,8 +474,10 @@ def compute_position_bias_summary(
         idxs = [CANONICAL_STATES.index(str(s)) for s in order]
         p_slots = [p[i] for i in idxs]
         q_slots = [q[i] for i in idxs]
-        top_slot = max(range(4), key=lambda k: p_slots[k])
-        top_vec = [1.0 if k == top_slot else 0.0 for k in range(4)]
+        # Taking the first maximum would introduce a preference for earlier slots.
+        peak = max(p_slots)
+        share = 1.0 / p_slots.count(peak)
+        top_vec = [share if value == peak else 0.0 for value in p_slots]
 
         fam_pred_slots[fid].append(p_slots)
         fam_ref_slots[fid].append(q_slots)

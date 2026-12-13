@@ -466,11 +466,15 @@ def _flip_panel(rows: Sequence[Row]) -> str:
         body = [
             [
                 _fmt(r["policy"]),
-                f"{float(r['delta_p_pref_A']):+.4f} [{float(r['delta_p_pref_A_ci95_low']):+.4f}, "
-                f"{float(r['delta_p_pref_A_ci95_high']):+.4f}]",
+                (
+                    f"{float(r['delta_p_pref_A']):+.4f} [{float(r['delta_p_pref_A_ci95_low']):+.4f}, "
+                    f"{float(r['delta_p_pref_A_ci95_high']):+.4f}]"
+                ),
                 f"{float(r['delta_q_pref_A']):+.4f}",
-                f"{float(r['delta_p_AL']):+.4f} [{float(r['delta_p_AL_ci95_low']):+.4f}, "
-                f"{float(r['delta_p_AL_ci95_high']):+.4f}]",
+                (
+                    f"{float(r['delta_p_AL']):+.4f} [{float(r['delta_p_AL_ci95_low']):+.4f}, "
+                    f"{float(r['delta_p_AL_ci95_high']):+.4f}]"
+                ),
                 f"{float(r['delta_q_AL']):+.4f}",
             ]
             for r in items
@@ -615,8 +619,9 @@ def build_offline_html_report(
             "position-bias",
             "Position Bias",
             "MCQ option-position bias audit (slots 1–4)",
-            "<p>Mean predicted probability mapped back to displayed option slots 1–4. Under uniformly "
-            "shuffled option orders, unbiased predictors match the ~0.25 reference slot marginals (Pos TV = 0).</p>"
+            "<p>Pos TV compares mean probabilities in displayed slots 1–4 with the reference "
+            "slot means. Top-1 TV compares the winning slot frequencies with a uniform distribution. "
+            "Exact ties share one vote equally among the highest-scoring slots.</p>"
             + _position_bias_panel(position_bias_rows),
         )
     if flip_rows:
@@ -953,6 +958,7 @@ def _latex_tables(
             [
                 r"\begin{table}[!htbp]\centering\footnotesize",
                 r"\caption{Option-position bias across displayed slots 1--4. "
+                r"Exact ties share one vote equally in the top-1 audit. "
                 + _tex(context)
                 + ".}",
                 r"\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}",

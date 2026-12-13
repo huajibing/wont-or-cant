@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,45 @@ def test_position_bias_detects_slot_skew_and_is_zero_for_oracle() -> None:
     assert res_biased["top1_tv_bias"] == pytest.approx(0.75, abs=1e-9)
 
 
+def test_position_audit_does_not_invent_a_first_slot_preference() -> None:
+    samples = [
+        {"sample_id": str(i), "family_id": 1, "option_order": order, "q_ref": [0.25] * 4}
+        for i, order in enumerate(permutations(CANONICAL_STATES))
+    ]
+    for probs in ([0.25] * 4, [0.4, 0.1, 0.4, 0.1]):
+        preds = {s["sample_id"]: probs for s in samples}
+        result = compute_position_bias_summary("symmetric", samples, preds)
+        assert result["top1_tv_bias"] == pytest.approx(0)
+        assert all(result[f"top1_slot_{k}_rate"] == pytest.approx(0.25) for k in range(1, 5))
+
+
+def test_position_audit_splits_only_exact_ties_in_display_order() -> None:
+    sample = {
+        "sample_id": "s",
+        "family_id": 1,
+        "option_order": ["BH", "AL", "AH", "BL"],
+        "q_ref": [0.25] * 4,
+    }
+    for last, expected in ((0.4, [0, 0.5, 0, 0.5]), (math.nextafter(0.4, 1), [0, 0, 0, 1])):
+        result = compute_position_bias_summary("m", [sample], {"s": [0.4, 0.1, last, 0.1]})
+        assert [result[f"top1_slot_{k}_rate"] for k in range(1, 5)] == expected
+        assert result["slot_4_mean"] == last
+
+
+def test_position_audit_keeps_equal_family_weights_for_partial_ties() -> None:
+    samples = [
+        {"sample_id": sid, "family_id": fid, "option_order": CANONICAL_STATES, "q_ref": [0.25] * 4}
+        for sid, fid in (("a", 1), ("b", 1), ("c", 2))
+    ]
+    tied = [0.1, 0.3, 0.3, 0.3]
+    preds = {"a": tied, "b": tied, "c": [0.7, 0.1, 0.1, 0.1]}
+    result = compute_position_bias_summary("m", samples, preds)
+    rates = [result[f"top1_slot_{k}_rate"] for k in range(1, 5)]
+    assert rates == pytest.approx([0.5, 1 / 6, 1 / 6, 1 / 6])
+    assert result["top1_tv_bias"] == pytest.approx(0.25)
+    assert result["slot_1_mean"] == pytest.approx(0.4)
+
+
 def test_delayed_flip_by_family_tracks_signed_shifts() -> None:
     samples = [
         {
@@ -150,6 +190,7 @@ def test_round3_latex_tables_need_only_booktabs() -> None:
     assert r"IS\_v1" in tex
     assert r"\mathrm{KL}_{C|G}" in tex
     assert r"\mathrm{TV}_{\mathrm{pos}}" in tex
+    assert "Exact ties share one vote" in tex
 
 
 def test_score_cli_round3_diagnostics_and_pdf(tmp_path: Path) -> None:
@@ -217,6 +258,7 @@ def test_score_cli_round3_diagnostics_and_pdf(tmp_path: Path) -> None:
             "--paper",
         ],
         cwd=root,
+        check=False,
         capture_output=True,
         text=True,
         env={**os.environ, "PYTHONPATH": str(root / "src")},
@@ -242,6 +284,7 @@ def test_score_cli_round3_diagnostics_and_pdf(tmp_path: Path) -> None:
     html = (out_dir / "report.html").read_text(encoding="utf-8")
     assert "Goal vs. capability marginal error and KL chain-rule decomposition" in html
     assert "MCQ option-position bias audit" in html
+    assert "Exact ties share one vote" in html
     assert "Signed delayed-cart belief shifts" in html
 
     pdf_path = out_dir / "paper" / "decomposition.pdf"
